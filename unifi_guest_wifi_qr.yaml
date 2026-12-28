@@ -1,0 +1,243 @@
+blueprint:
+  name: ESC/POS — UniFi Guest Wi-Fi Voucher
+  description: >
+    Print a guest Wi-Fi ticket for a UniFi Hotspot: a QR code that joins the
+    open guest network, plus the voucher code to enter on the sign-in page.
+
+    The voucher is deliberately NOT part of the QR code. A hotspot network is
+    open, and the voucher is entered on the captive portal after joining, so
+    it is not a Wi-Fi password.
+
+    Requires the UniFi Hotspot Manager integration (ufozone/ha-unifi-voucher)
+    and the ESC/POS Thermal Printer integration. Based on the "Guest Wi-Fi QR"
+    blueprint by cognitivegears.
+  domain: script
+  input:
+    printer:
+      name: Printer
+      description: ESC/POS printer device to print to.
+      selector:
+        device:
+          integration: escpos_printer
+    voucher_sensor:
+      name: Voucher sensor
+      description: Sensor whose state is the current voucher code.
+      default: sensor.600ee7a8476994051785789d_voucher
+      selector:
+        entity:
+          filter:
+            - integration: unifi_voucher
+              domain: sensor
+    new_voucher:
+      name: Create a new voucher for each ticket
+      description: >
+        Off prints the sensor's current voucher, so two tickets printed before
+        the first is used show the same code. On creates a voucher first, using
+        the integration's default settings, so every ticket is unique.
+      default: false
+      selector:
+        boolean: {}
+    ssid:
+      name: SSID
+      description: >
+        Guest network name. Leave blank to use the name configured in the
+        UniFi Hotspot Manager integration.
+      default: ""
+      selector:
+        text: {}
+    hidden:
+      name: Hidden network
+      description: Turn on if the guest network does not broadcast its name.
+      default: false
+      selector:
+        boolean: {}
+    title:
+      name: Title
+      description: Header text above the QR code.
+      default: Guest Wi-Fi
+      selector:
+        text: {}
+    qr_size:
+      name: QR size
+      description: QR module size (1-16). 6-8 suits phones at arm's length.
+      default: 7
+      selector:
+        number:
+          min: 1
+          max: 16
+          step: 1
+          mode: slider
+    show_details:
+      name: Print voucher details
+      description: >
+        Also print the network name, how long the voucher lasts, how often it
+        can be used, and any data or speed limits.
+      default: true
+      selector:
+        boolean: {}
+
+# queued: several presses each print a ticket, one at a time.
+mode: queued
+max_exceeded: silent
+
+sequence:
+  - variables:
+      voucher_sensor: !input voucher_sensor
+      new_voucher: !input new_voucher
+      ssid_input: !input ssid
+      hidden_input: !input hidden
+      show_details: !input show_details
+      previous_code: "{{ states(voucher_sensor) }}"
+      previous_pull: "{{ state_attr(voucher_sensor, 'last_pull') | string }}"
+
+  - if:
+      - condition: template
+        value_template: "{{ new_voucher }}"
+    then:
+      - action: unifi_voucher.create
+        data:
+          number: 1
+      - wait_template: >-
+          {{ states(voucher_sensor) not in
+             [previous_code, 'unknown', 'unavailable'] }}
+        timeout: "00:00:20"
+        continue_on_timeout: true
+      - if:
+          - condition: template
+            value_template: "{{ not wait.completed }}"
+        then:
+          - stop: UniFi did not return a new voucher, so nothing was printed.
+            error: true
+    else:
+      # Refresh first, so a voucher that was just used is not printed again.
+      - action: unifi_voucher.update
+      - wait_template: >-
+          {{ state_attr(voucher_sensor, 'last_pull') | string
+             != previous_pull }}
+        timeout: "00:00:10"
+        continue_on_timeout: true
+
+  - if:
+      - condition: template
+        value_template: >-
+          {{ states(voucher_sensor) in ['unknown', 'unavailable', ''] }}
+    then:
+      - stop: No voucher is available, so nothing was printed.
+        error: true
+
+  # Read everything after the refresh so the ticket matches the live voucher.
+  - variables:
+      voucher_code: "{{ states(voucher_sensor) }}"
+      ssid: >-
+        {{ ssid_input if ssid_input | string | trim | length > 0
+           else state_attr(voucher_sensor, 'wlan_name') or '' }}
+
+  - if:
+      - condition: template
+        value_template: "{{ ssid | string | length == 0 }}"
+    then:
+      - stop: No guest network name is set, so nothing was printed.
+        error: true
+
+  - variables:
+      # \ ; , : " are reserved in WIFI: codes and need a backslash.
+      ssid_escaped: >-
+        {{ (ssid | string)
+           | replace('\\', '\\\\') | replace(';', '\\;')
+           | replace(',', '\\,') | replace(':', '\\:')
+           | replace('"', '\\"') }}
+      wifi_uri: >-
+        WIFI:T:nopass;S:{{ ssid_escaped }};{% if hidden_input %}H:true;{% endif %};
+      details_table: >-
+        {% set units = {'d': 'day', 'h': 'hour', 'min': 'minute', 's': 'second'} %}
+        {% set ns = namespace(rows=[['Network', ssid | string]], parts=[]) %}
+        {% for part in (state_attr(voucher_sensor, 'duration') or '').split(', ') if ' ' in part %}
+          {% set n, unit = part.split(' ') %}
+          {% set ns.parts = ns.parts + [n ~ ' ' ~ units.get(unit, unit) ~ ('' if n == '1' else 's')] %}
+        {% endfor %}
+        {% if ns.parts %}
+          {% set ns.rows = ns.rows + [['Valid for', ns.parts | join(', ')]] %}
+        {% endif %}
+        {% set quota = state_attr(voucher_sensor, 'quota') %}
+        {% if quota is number %}
+          {% set uses = 'Unlimited' if quota == 0 else 'Once' if quota == 1 else quota ~ ' times' %}
+          {% set ns.rows = ns.rows + [['Can be used', uses]] %}
+        {% endif %}
+        {% for attr, label in [('usage_quota', 'Data limit'), ('rate_max_down', 'Download'), ('rate_max_up', 'Upload')] %}
+          {% if state_attr(voucher_sensor, attr) %}
+            {% set ns.rows = ns.rows + [[label, state_attr(voucher_sensor, attr)]] %}
+          {% endif %}
+        {% endfor %}
+        {{ ns.rows }}
+
+  - action: escpos_printer.print_text_utf8
+    target:
+      device_id: !input printer
+    data:
+      text: !input title
+      align: center
+      bold: true
+      width: double
+      height: double
+      cut: none
+      feed: 1
+  - action: escpos_printer.print_text_utf8
+    target:
+      device_id: !input printer
+    data:
+      text: "1. Scan to join the network"
+      align: center
+      cut: none
+  - action: escpos_printer.print_qr
+    target:
+      device_id: !input printer
+    data:
+      data: "{{ wifi_uri }}"
+      size: !input qr_size
+      ec: "M"
+      align: center
+      cut: none
+      feed: 1
+  - action: escpos_printer.print_text_utf8
+    target:
+      device_id: !input printer
+    data:
+      text: "2. Enter this voucher when asked"
+      align: center
+      cut: none
+      feed: 1
+  - action: escpos_printer.print_text_utf8
+    target:
+      device_id: !input printer
+    data:
+      text: "{{ voucher_code }}"
+      align: center
+      bold: true
+      width: double
+      height: double
+      cut: none
+      feed: 1
+  - if:
+      - condition: template
+        value_template: "{{ show_details }}"
+    then:
+      - action: escpos_printer.print_kvtable
+        target:
+          device_id: !input printer
+        data:
+          items: "{{ details_table }}"
+          value_align: left
+          cut: none
+          feed: 1
+  - action: escpos_printer.print_text_utf8
+    target:
+      device_id: !input printer
+    data:
+      text: "No sign-in page? Open your web browser."
+      align: center
+      cut: none
+  - action: escpos_printer.cut
+    target:
+      device_id: !input printer
+    data:
+      mode: full
