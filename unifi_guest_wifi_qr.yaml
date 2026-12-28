@@ -22,7 +22,7 @@ blueprint:
     voucher_sensor:
       name: Voucher sensor
       description: Sensor whose state is the current voucher code.
-      default: sensor.600ee7a8476994051785789d_voucher
+      default: sensor.guest_wifi_voucher
       selector:
         entity:
           filter:
